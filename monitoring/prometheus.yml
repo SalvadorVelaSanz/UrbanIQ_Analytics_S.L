@@ -1,0 +1,87 @@
+# my global config
+global:
+  scrape_interval: 30s # Set the scrape interval to every 15 seconds. Default is every 1 minute.
+  evaluation_interval: 15s # Evaluate rules every 15 seconds. The default is every 1 minute.
+  # scrape_timeout is set to the global default (10s).
+
+# Alertmanager configuration
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+          # - alertmanager:9093
+
+# Load rules once and periodically evaluate them according to the global 'evaluation_interval'.
+rule_files:
+  # - "first_rules.yml"
+  # - "second_rules.yml"
+
+scrape_configs:
+  # El propio Prometheus se monitoriza a sí mismo
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+        labels:
+          app: "prometheus"
+
+  # Métricas JMX de los 2 Brokers de Kafka
+  # Prometheus usa el DNS interno de Docker para resolver los contenedores
+  - job_name: "kafka-brokers"
+    static_configs:
+      - targets:
+        - "kafka-broker-1:9091"
+        - "kafka-broker-2:9091"
+
+  # Métricas JMX de los 2 Controllers de Kafka
+  - job_name: "kafka-controllers"
+    static_configs:
+      - targets:
+        - "kafka-controller-1:9091"
+        - "kafka-controller-2:9091"
+
+  # Job unificado con todos los nodos Kafka (útil para dashboards que agrupan todo)
+  - job_name: "kafka"
+    static_configs:
+      - targets:
+        - "kafka-controller-1:9091"
+        - "kafka-controller-2:9091"
+        - "kafka-broker-1:9091"
+        - "kafka-broker-2:9091"
+
+  # Métricas de Consumer Lag (calculadas por kafka-exporter, no por JMX)
+  - job_name: "kafka-exporter"
+    static_configs:
+      - targets: ["kafka-exporter:9308"]
+
+  # Monitorización de nuestro Clúster de Spark
+  # Scrape del Spark Master
+  - job_name: "spark-master"
+    metrics_path: '/metrics/master/prometheus'
+    static_configs:
+      - targets:
+        - "spark-master:8080"
+
+  # Scrape de los 2 Spark Workers
+  - job_name: "spark-workers"
+    metrics_path: '/metrics/prometheus'
+    static_configs:
+      - targets:
+        - "spark-worker-1:8081"
+        - "spark-worker-2:8081"
+
+  # Scrape del Cerebro de HDFS (NameNode)
+  - job_name: "hadoop-namenode"
+    static_configs:
+      - targets: ["namenode:9091"]
+
+  # Scrape del Secondary NameNode
+  - job_name: "hadoop-secondarynamenode"
+    static_configs:
+      - targets: ["secondary_namenode:9091"]
+
+  # Scrape de los 2 DataNodes de HDFS
+  - job_name: "hadoop-datanodes"
+    static_configs:
+      - targets:
+        - "datanode1:9091"
+        - "datanode2:9091"

@@ -1,0 +1,23 @@
+# ─── Sensores IoT sintéticos ──────────────────────────────────────────────────
+# Productor Kafka en los scripts de sensor (scripts/Sensores/)
+kafka-python==2.0.2
+
+# Peticiones HTTP a APIs externas (REE, Open-Meteo, OpenWeather)
+requests==2.32.3
+
+# ─── Spark (procesamiento batch y streaming) ──────────────────────────────────
+# PySpark debe coincidir con la imagen Docker usada: spark:4.0.1
+pyspark==4.0.0
+
+# ─── Notas de entorno ─────────────────────────────────────────────────────────
+# Elasticsearch se accede desde los workers de Spark vía la API REST de urllib
+# (sin cliente Python externo). El conector ES-Spark se añade en spark-submit
+# con --packages o --jars, no aquí.
+#
+# Instalar en el host (para los sensores y los scripts de ingesta):
+#   pip install -r requirements.txt
+#
+# Instalar requests dentro del contenedor Spark (necesario en cada reinicio):
+#   docker exec spark-master_SVS pip install requests
+#
+# Python mínimo requerido: 3.9 (usa zoneinfo, disponible desde 3.9)

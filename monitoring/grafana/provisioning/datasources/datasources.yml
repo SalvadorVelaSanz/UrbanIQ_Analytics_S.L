@@ -1,0 +1,55 @@
+﻿apiVersion: 1
+
+datasources:
+
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+
+  - name: ES-Alertas
+    type: elasticsearch
+    access: proxy
+    url: http://elasticsearch:9200
+    database: "alertas-sensores"
+    isDefault: false
+    editable: true
+    jsonData:
+      esVersion: "8.0.0"
+      timeField: "@timestamp"
+      interval: ""
+      maxConcurrentShardRequests: 5
+      logMessageField: descripcion
+      logLevelField: severidad
+
+  - name: ES-Conocimiento
+    type: elasticsearch
+    access: proxy
+    url: http://elasticsearch:9200
+    database: "conocimiento-enriquecido"
+    isDefault: false
+    editable: true
+    jsonData:
+      esVersion: "8.0.0"
+      timeField: "@timestamp"
+      interval: ""
+      maxConcurrentShardRequests: 5
+      logMessageField: fuente
+      logLevelField: severidad
+
+  - name: ES-Historico
+    type: elasticsearch
+    access: proxy
+    url: http://elasticsearch:9200
+    database: "historico-proceso-*"
+    isDefault: false
+    editable: true
+    jsonData:
+      esVersion: "8.0.0"
+      timeField: "@timestamp"
+      interval: ""
+      maxConcurrentShardRequests: 5
+      logMessageField: proceso
+      logLevelField: zona

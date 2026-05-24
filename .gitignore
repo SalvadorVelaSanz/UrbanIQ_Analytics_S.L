@@ -1,0 +1,47 @@
+# ─── Entorno virtual Python ───────────────────────────────────────────────────
+.venv/
+venv/
+env/
+
+# ─── Caché de Python ──────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+
+# ─── Variables de entorno y secretos ─────────────────────────────────────────
+# .env          ← excluido si existiera (credenciales como OPENWEATHER_API_KEY)
+# hadoop.env    ← INCLUIDO: solo configuración de Hadoop, sin credenciales
+.env
+*.secret
+
+# ─── Datos locales generados (no versionar) ───────────────────────────────────
+data/
+scripts/ingesta/datos_historicos/
+scripts/Sensores/datos_sinteticos/
+
+# ─── Claude Code (configuración local de la sesión) ───────────────────────────
+.claude/
+
+# ─── Logs ─────────────────────────────────────────────────────────────────────
+*.log
+logs/
+
+# ─── IDEs ─────────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.iml
+
+# ─── Sistema operativo ────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ─── Drivers JDBC (solo usados en servicios comentados — Hive/HiveServer2) ────
+# Los tres JARs de drivers/ solo aparecen en líneas comentadas del docker-compose.
+# No son necesarios para levantar el stack activo; se excluyen por peso (~10 MB).
+drivers/
+
+# NOTA: monitoring/ NO se excluye — el docker-compose monta 13 volúmenes de esa
+# carpeta (HDFS, Kafka, Spark, Prometheus, Grafana). Sin ella, docker-compose up falla.
+
+# ─── Archivos de respaldo ─────────────────────────────────────────────────────
+respaldo.yml

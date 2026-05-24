@@ -1,0 +1,736 @@
+networks:
+    bda-network:
+        driver: bridge
+        name: bda-network
+
+volumes:
+    namenode_data:
+    secondary_namenode_data:
+    datanode1_data:
+    datanode2_data:
+    portainer_data:
+    #postgres_data: # Persistencia del catálogo
+    spark_master_logs:
+    spark_worker1_logs:
+    spark_worker2_logs:
+    kafka_controller_1_data:
+    kafka_controller_2_data:
+    kafka_broker_1_data:
+    kafka_broker_2_data:
+    prometheus_data:
+    grafana_data: {}
+    elasticsearch_data:
+
+services:
+    # --- INFRAESTRUCTURA DEVOPS ---
+
+    # --- TRAEFIK: Reverse Proxy y Gestor de Rutas ---
+    # Traefik actúa como el único punto de entrada (puerta de enlace) para nuestro cluster.
+    # Su función es interceptar todas las peticiones HTTP (en el puerto 80) y, basándose
+    # en el dominio solicitado (ej. 'portainer.localhost'), redirigir el tráfico al 
+    # contenedor correcto de forma automática. Esto nos evita tener que gestionar y recordar
+    # un puerto diferente para cada servicio. El dashboard en el puerto 8089 nos permite
+    # ver las rutas que ha descubierto y si están activas.
+    # Si quiere añadirlo a más servicios, usa la etiqueta 'labels' para definir las reglas de Traefik, como está en portainer y namenode
+    traefik:
+        image: traefik:v3.6.2
+        container_name: traefik_SVS
+        mem_limit: 96m          # ← bajado de 128m: proxy ligero, no necesita más
+        cpus: 0.25
+        command:
+        - "--api.insecure=true" # Habilita el dashboard inseguro para desarrollo
+        - "--providers.docker=true" # Escucha eventos de Docker
+        - "--providers.docker.exposedbydefault=false" # Seguridad: No exponer nada automáticamente
+        - "--entrypoints.web.address=:80" # Punto de entrada HTTP estándar
+        ports:
+        - "80:80"       # Peticiones HTTP del host
+        - "8089:8080"   # Dashboard de administración de Traefik
+        volumes:
+        - "/var/run/docker.sock:/var/run/docker.sock:ro" # Traefik necesita acceso al socket de Docker
+        networks:
+        - bda-network
+
+    # --- PORTAINER: Interfaz Gráfica para Docker ---
+    # Portainer nos da una UI web para gestionar de forma visual nuestros contenedores,
+    # imágenes, redes y volúmenes, facilitando la administración del entorno Docker.
+    #
+    # Este servicio está configurado para ser accesible de dos maneras:
+    # 1. Acceso Directo: A través del puerto 9000 (http://localhost:9000). Esto es gracias
+    #    a la sección 'ports'. Es un acceso fiable y directo.
+    # 2. Acceso vía Traefik: Las 'labels' definen la regla para acceder por el dominio
+    #    http://portainer.localhost. Esto permite unificar el acceso a todos los servicios
+    #    bajo el mismo proxy inverso, usando nombres amigables en lugar de puertos
+    portainer:
+        image: portainer/portainer-ce:latest
+        container_name: portainer_SVS
+        mem_limit: 96m          # ← bajado de 128m: solo UI, no procesamiento
+        cpus: 0.25
+        networks:
+        - bda-network
+        ports:
+            # Mapeo de puertos directo: <PUERTO_EN_EL_HOST>:<PUERTO_EN_EL_CONTENEDOR>
+            # Exponemos la UI de Portainer (puerto 9000) en el puerto 9010 de nuestra máquina para evitar conflictos con el 9000 del namenode
+            - "9010:9000"
+        volumes:
+        - "/var/run/docker.sock:/var/run/docker.sock:ro" # Acceso al socket de Docker
+        - portainer_data:/data # Volumen para persistir la data de Portainer
+        command: -H unix:///var/run/docker.sock
+        labels:
+            # Activamos Traefik para este contenedor
+            - "traefik.enable=true"
+            # Regla: si el host es 'portainer.localhost', reenvía a este servicio
+            - "traefik.http.routers.portainer.rule=Host(`portainer.localhost`)"
+            # Definimos el punto de entrada (entrypoint) como 'web' (puerto 80)
+            - "traefik.http.routers.portainer.entrypoints=web"
+            # IMPORTANTE: Decirle a Traefik cuál es el puerto interno del servicio web (9000)
+            - "traefik.http.services.portainer.loadbalancer.server.port=9000"
+
+    # --- SERVICIOS BIG DATA (Con etiquetas Traefik) ---
+    # --- CAPA DE ALMACENAMIENTO (HDFS)  ---
+    namenode:
+        image: apache/hadoop:3.4.1
+        container_name: namenode_SVS
+        mem_limit: 1g          # ← subido de 512m: el namenode mantiene en RAM todo el namespace de HDFS
+        cpus: 1                # ← AUMENTADO de 0.5 a 1.0 (crítico para checkpoints)
+        hostname: namenode
+        user: root
+        networks:
+            bda-network:
+                aliases:
+                    - cluster-bda # Alias for the namenode service. Para que así pueda resolver docker. Docker registra ese nombre de host en la red.
+        ports:
+            - "9870:9870" # UI Web
+        env_file:
+            - ./hadoop.env
+        environment:
+            # --- INYECCIÓN DE OBSERVABILIDAD HDFS ---
+            # Cargamos el agente JMX en el puerto 9091
+            - HDFS_NAMENODE_OPTS=-javaagent:/opt/hadoop/jmx/jmx_prometheus_javaagent-1.5.0.jar=9091:/opt/hadoop/jmx/hadoop-jmx.yml
+        volumes:
+            - namenode_data:/opt/hadoop/hadoop_data/hdfs/namenode
+            # --- MONTAJE DEL AGENTE ---
+            - ./monitoring/jmx:/opt/hadoop/jmx:ro
+        command: 
+        - "/bin/bash"
+        - "-c"
+        - "if [ ! -d /opt/hadoop/hadoop_data/hdfs/namenode/current ]; then echo '--- FORMATTING NAMENODE (FRESH START) ---'; hdfs namenode -format -nonInteractive; else echo '--- NAMENODE DATA FOUND (NO FORMAT) ---'; fi; hdfs namenode"
+        labels:
+            # Activamos Traefik para este contenedor
+            - "traefik.enable=true"
+            # Regla de enrutamiento: responder a namenode.localhost
+            - "traefik.http.routers.namenode.rule=Host(`namenode.localhost`)"
+            # IMPORTANTE: Decirle a Traefik cuál es el puerto interno del servicio web (9870)
+            - "traefik.http.services.namenode.loadbalancer.server.port=9870"
+
+
+    secondary_namenode:
+        image: apache/hadoop:3.4.1
+        container_name: secondary_namenode_SVS
+        mem_limit: 512m         # ← bajado de 768m: solo hace checkpoints ocasionales
+        cpus: 0.25
+        hostname: secondary_namenode
+        user: root
+        networks:
+            - bda-network
+        ports:
+            - "9868:9868"
+        env_file:
+            - ./hadoop.env
+        environment:
+            # --- INYECCIÓN DE OBSERVABILIDAD HDFS ---
+            # Cargamos el agente JMX en el puerto 9091
+            - HDFS_SECONDARYNAMENODE_OPTS=-javaagent:/opt/hadoop/jmx/jmx_prometheus_javaagent-1.5.0.jar=9091:/opt/hadoop/jmx/hadoop-jmx.yml
+        depends_on:
+            - namenode
+        volumes:
+            - secondary_namenode_data:/opt/hadoop/hadoop_data/hdfs/secondary_namenode
+            # --- MONTAJE DEL AGENTE ---
+            - ./monitoring/jmx:/opt/hadoop/jmx:ro
+        command: ["hdfs", "secondarynamenode"]
+
+    datanode1:
+        image: apache/hadoop:3.4.1
+        container_name: datanode1_SVS
+        mem_limit: 512m         # ← bajado de 768m: almacenamiento, no procesamiento intensivo
+        cpus: 0.5
+        hostname: datanode1
+        user: root
+        networks:
+            - bda-network
+        env_file:
+            - ./hadoop.env
+        environment:
+            # --- INYECCIÓN DE OBSERVABILIDAD HDFS ---
+            # Cargamos el agente JMX en el puerto 9091
+            - HDFS_DATANODE_OPTS=-javaagent:/opt/hadoop/jmx/jmx_prometheus_javaagent-1.5.0.jar=9091:/opt/hadoop/jmx/hadoop-jmx.yml
+        depends_on:
+            - namenode
+        volumes:
+            - datanode1_data:/opt/hadoop/hadoop_data/hdfs/datanode
+            # --- MONTAJE DEL AGENTE ---
+            - ./monitoring/jmx:/opt/hadoop/jmx:ro
+        command: ["hdfs", "datanode"]
+
+    datanode2:
+        image: apache/hadoop:3.4.1
+        container_name: datanode2_SVS
+        mem_limit: 512m         # ← bajado de 768m: almacenamiento, no procesamiento intensivo
+        cpus: 0.5
+        hostname: datanode2
+        user: root
+        networks:
+            - bda-network
+        env_file:
+            - ./hadoop.env
+        environment:
+            # --- INYECCIÓN DE OBSERVABILIDAD HDFS ---
+            # Cargamos el agente JMX en el puerto 9091
+            - HDFS_DATANODE_OPTS=-javaagent:/opt/hadoop/jmx/jmx_prometheus_javaagent-1.5.0.jar=9091:/opt/hadoop/jmx/hadoop-jmx.yml
+        depends_on:
+            - namenode
+        volumes:
+            - datanode2_data:/opt/hadoop/hadoop_data/hdfs/datanode
+            # --- MONTAJE DEL AGENTE ---
+            - ./monitoring/jmx:/opt/hadoop/jmx:ro
+        command: ["hdfs", "datanode"]
+
+
+    # --- CAPA DE PROCESAMIENTO (YARN) ---
+
+    resourcemanager:
+        image: apache/hadoop:3.4.1
+        container_name: resourcemanager_SVS
+        mem_limit: 384m         # ← bajado de 512m: YARN no participa en el pipeline de streaming
+        cpus: 0.5
+        hostname: resourcemanager
+        user: root
+        networks:
+            - bda-network
+        ports:
+            - "8088:8088" # YARN ResourceManager Web UI
+            - "8032:8032" # YARN ResourceManager RPC
+        env_file:
+            - ./hadoop.env
+        depends_on:
+            - namenode
+        command: ["yarn", "resourcemanager"]
+        labels:
+            - "traefik.enable=true"
+            - "traefik.http.routers.resourcemanager.rule=Host(`yarn.localhost`)"
+            - "traefik.http.services.resourcemanager.loadbalancer.server.port=8088"
+
+    # NodeManager asociado a DataNode1
+    nodemanager1:
+        image: apache/hadoop:3.4.1
+        container_name: nodemanager1_SVS
+        mem_limit: 256m         # ← bajado de 384m: no ejecuta tareas en el pipeline de streaming
+        cpus: 0.5
+        hostname: nodemanager1
+        user: root
+        networks:
+            - bda-network
+        ports:
+            - "8042:8042" # Puerto único para la Web UI del NM1
+        env_file:
+            - ./hadoop.env
+        depends_on:
+            - resourcemanager
+            - namenode
+        command: ["yarn", "nodemanager"]
+
+    # NodeManager asociado a DataNode2
+    nodemanager2:
+        image: apache/hadoop:3.4.1
+        container_name: nodemanager2_SVS
+        mem_limit: 256m         # ← bajado de 384m: no ejecuta tareas en el pipeline de streaming
+        cpus: 0.5
+        hostname: nodemanager2
+        user: root
+        networks:
+            - bda-network
+        ports:
+            - "8043:8042" # Puerto único para la Web UI del NM2
+        env_file:
+            - ./hadoop.env
+        depends_on:
+            - resourcemanager
+            - namenode
+        command: ["yarn", "nodemanager"]
+
+    # --- CAPA DE PERSISTENCIA RELACIONAL (Catalog Database) ---
+    #postgres:
+    #  image: postgres:18
+    #  container_name: postgres
+    #  networks:
+    #    - bda-network
+    #  environment:
+    #    POSTGRES_DB: metastore_db
+    #    POSTGRES_USER: hive
+    #    POSTGRES_PASSWORD: hive_password
+    #    # Le decimos a Postgres dónde poner los datos exactamente (Necesario para Postgres 18+)
+    #    PGDATA: /var/lib/postgresql/data/pgdata
+    #  volumes:
+    #    - postgres_data:/var/lib/postgresql/data
+    #  # healthcheck declara una verificación que se ejecuta para determinar si los contenedores de servicio están "healthy" o no.
+    #  healthcheck:
+    #    test: ["CMD-SHELL", "pg_isready -U hive -d metastore_db"]
+    #    interval: 10s
+    #    timeout: 5s
+    #    retries: 5
+    # --- SERVICIO DE METADATOS (Hive Metastore) ---
+    #metastore:
+    #  image: apache/hive:standalone-metastore-4.2.0
+    #  container_name: metastore
+    #  networks:
+    #      - bda-network
+    #  environment:
+    #    SERVICE_NAME: metastore
+    #    # Credenciales explícitas para el script de inicio de la imagen
+    #    DB_DRIVER: postgres
+    #    # Configuración JAVA directa (Sin XMLs intermedios para la DB)
+    #    SERVICE_OPTS: >-
+    #        -Xmx1G 
+    #        -Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver
+    #        -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://postgres:5432/metastore_db
+    #        -Djavax.jdo.option.ConnectionUserName=hive
+    #        -Djavax.jdo.option.ConnectionPassword=hive_password
+    #        -Dhive.metastore.warehouse.dir=hdfs://namenode:9000/user/hive/warehouse
+    #        -Dfs.defaultFS=hdfs://namenode:9000
+    #  depends_on:
+    #    postgres:
+    #      # Establece la condición bajo la cual se considera satisfecha la dependencia (https://docs.docker.com/reference/compose-file/services/#depends_on)
+    #      condition: service_healthy
+    #    namenode:
+    #      condition: service_started
+    #  ports:
+    #    - "9083:9083" # Puerto Thrift expuesto para clientes externos
+    #  volumes:
+    #    # Inyección del Driver postgres y librerias YARN (Fix SystemClock Error)
+    #    - ./drivers/postgresql-42.7.8.jar:/opt/hive/lib/postgresql-jdbc.jar
+    #    # --- NUEVOS PARCHES PARA YARN (Fix SystemClock Error) ---
+    #    - ./drivers/hadoop-yarn-common-3.4.1.jar:/opt/hive/lib/hadoop-yarn-common-3.4.1.jar
+    #    - ./drivers/hadoop-yarn-api-3.4.1.jar:/opt/hive/lib/hadoop-yarn-api-3.4.1.jar
+
+    # --- MOTOR DE EJECUCIÓN SQL (HiveServer2) ---
+    #hiveserver2:
+    #  image: apache/hive:4.2.0
+    #  container_name: hiveserver2
+    #  networks:
+    #    - bda-network
+    #  environment:
+    #    SERVICE_NAME: hiveserver2
+    #    TEZ_CONTAINER_SIZE: 512 # Ajuste de memoria para contenedores Tez
+    #    # Evita re-inicializar el esquema (ya lo hace el metastore)
+    #    IS_RESUME: "true"
+    #    # Configuración: Conéctate al metastore remoto y usa HDFS
+    #    SERVICE_OPTS: >-
+    #        -Dhive.metastore.uris=thrift://metastore:9083
+    #        -Dhive.metastore.warehouse.dir=hdfs://namenode:9000/user/hive/warehouse
+    #        -Dfs.defaultFS=hdfs://namenode:9000
+    #  depends_on:
+    #    metastore:
+    #      condition: service_started
+    #    resourcemanager:
+    #      condition: service_started
+    #  ports:
+    #    - "10000:10000" # Puerto JDBC (Beeline/DBeaver)
+    #    - "10002:10002" # Web UI de HiveServer2
+    #  labels:
+    #    - "traefik.enable=true"
+    #    # Acceso HTTP a la UI de Hive
+    #    - "traefik.http.routers.hive.rule=Host(`hive.localhost`)"
+    #    - "traefik.http.services.hive.loadbalancer.server.port=10002"
+    #    - "traefik.http.routers.hive.entrypoints=web"
+    #    # Desactivando el paso de la cabecera Host (passHostHeader = false).
+    #    # Le decimos a Traefik que NO pase el nombre de dominio original al contenedor.
+    #    # Así, Traefik reescribirá la cabecera Host para que coincida con la IP interna del contenedor y el puerto 10002.
+    #    # Esto evita que Jetty de error en hiveserver2 por recibir tráfico del puerto 80.
+    #    - "traefik.http.services.hive.loadbalancer.passhostheader=false"
+
+    # -------------------------------------------
+    # --- MOTOR DE PROCESAMIENTO (Spark) ---
+    # APACHE SPARK (COMPUTE LAYER)
+    # Versión: 4.0.1 (Official Docker Image)
+    # Arquitectura: Standalone Mode (1 Master + 2 Workers)
+    # -------------------------------------------
+
+    spark-master:
+      image: spark:4.0.1
+      container_name: spark-master_SVS
+      mem_limit: 1536m
+      cpus: 1
+      hostname: spark-master
+      user: root # Necesario para escribir logs en volúmenes
+      networks:
+        - bda-network
+      ports:
+        - "7077:7077" # Puerto RPC (Necesario para enviar trabajos desde fuera)
+        - "8080:8080" # Puerto Web UI
+      volumes:
+        - spark_master_logs:/opt/spark/logs
+        # --- Inyectamos la configuración de métricas ---
+        - ./monitoring/spark_conf/metrics.properties:/opt/spark/conf/metrics.properties:ro
+        # --- Volumen para guardar agregaciones JSON localmente ---
+        - ./scripts/spark/agregaciones:/opt/spark/agregaciones
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.spark.rule=Host(`spark.localhost`)"
+        - "traefik.http.services.spark.loadbalancer.server.port=8080"
+        - "traefik.http.routers.spark.entrypoints=web"
+      # Arrancamos la clase Master directamente
+      command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+
+    spark-worker-1:
+        image: spark:4.0.1
+        container_name: spark-worker-1_SVS
+        mem_limit: 768m
+        cpus: 1
+        hostname: spark-worker-1
+        user: root
+        networks:
+            - bda-network
+        environment:
+            # --- GESTIÓN DE RECURSOS ---
+            # Spark detecta nativamente estas variables al arrancar la JVM.
+            - SPARK_WORKER_MEMORY=512m  # Límite de RAM por Worker
+            - SPARK_WORKER_CORES=1    # Descomentar para limitar CPU
+        volumes:
+            - spark_worker1_logs:/opt/spark/logs
+            # --- Inyectamos la configuración de métricas ---
+            - ./monitoring/spark_conf/metrics.properties:/opt/spark/conf/metrics.properties:ro
+            # --- Compartimos la carpeta de agregaciones con el master ---
+            - ./scripts/spark/agregaciones:/opt/spark/agregaciones
+        depends_on:
+            - spark-master
+            - namenode
+        # Arrancamos la clase Worker apuntando al Master
+        command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "--webui-port", "8081", "spark://spark-master:7077"]
+
+    spark-worker-2:
+        image: spark:4.0.1
+        container_name: spark-worker-2_SVS
+        mem_limit: 768m
+        cpus: 1
+        hostname: spark-worker-2
+        user: root
+        networks:
+            - bda-network
+        environment:
+            - SPARK_WORKER_MEMORY=512m
+            - SPARK_WORKER_CORES=1    # Descomentar para limitar CPU
+        volumes:
+            - spark_worker2_logs:/opt/spark/logs
+            # --- Inyectamos la configuración de métricas ---
+            - ./monitoring/spark_conf/metrics.properties:/opt/spark/conf/metrics.properties:ro
+            # --- Compartimos la carpeta de agregaciones con el master ---
+            - ./scripts/spark/agregaciones:/opt/spark/agregaciones
+        depends_on:
+            - spark-master
+            - namenode
+        # Arrancamos la clase Worker apuntando al Master
+        command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "--webui-port", "8081", "spark://spark-master:7077"]
+
+    # -------------------------------------------
+    # SPARK CONNECT SERVER (Gateway para Clientes Remotos)
+    # Eliminado: no se usa en el flujo de trabajo del proyecto (todos los jobs
+    # se lanzan via docker exec + spark-submit directamente en spark-master).
+    # Los 640m liberados se han reasignado al namenode.
+    # -------------------------------------------
+
+    # -------------------------------------------
+    # APACHE KAFKA (STREAMING LAYER)
+    # Arquitectura: 2 Controllers + 2 Brokers (KRaft Isolated)
+    # -------------------------------------------
+
+    kafka-controller-1:
+      image: apache/kafka:4.2.0
+      container_name: kafka-controller-1_SVS
+      mem_limit: 384m         # ← bajado de 512m: JVM en 256M, margen suficiente para overhead
+      cpus: 0.25
+      user: root
+      networks:
+        - bda-network
+      environment:
+        KAFKA_NODE_ID: 1
+        KAFKA_PROCESS_ROLES: controller
+        KAFKA_LISTENERS: CONTROLLER://:9093
+        KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+        KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+        KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-controller-1:9093,2@kafka-controller-2:9093
+        KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+        CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+        # Limitamos RAM para entornos de laboratorio
+        KAFKA_JVM_PERFORMANCE_OPTS: "-Xmx256M -Xms256M"
+        # --- INYECCIÓN DEL AGENTE JMX ---
+        # Le decimos a Java que cargue el agente en el puerto 9091 usando el archivo de reglas
+        KAFKA_OPTS: "-javaagent:/opt/kafka/jmx/jmx_prometheus_javaagent-1.5.0.jar=9091:/opt/kafka/jmx/kafka-jmx.yml"
+      volumes:
+        - kafka_controller_1_data:/tmp/kafka-logs
+        # Montamos la carpeta local en el contenedor en modo lectura
+        - ./monitoring/jmx:/opt/kafka/jmx:ro
+
+    kafka-controller-2:
+      image: apache/kafka:4.2.0
+      container_name: kafka-controller-2_SVS
+      mem_limit: 384m         # ← bajado de 512m: JVM en 256M, margen suficiente para overhead
+      cpus: 0.25
+      user: root
+      networks:
+        - bda-network
+      environment:
+        KAFKA_NODE_ID: 2
+        KAFKA_PROCESS_ROLES: controller
+        KAFKA_LISTENERS: CONTROLLER://:9093
+        KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+        KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+        KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-controller-1:9093,2@kafka-controller-2:9093
+        KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+        CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+        KAFKA_JVM_PERFORMANCE_OPTS: "-Xmx256M -Xms256M"
+        # --- INYECCIÓN DEL AGENTE JMX ---
+        # Le decimos a Java que cargue el agente en el puerto 9091 usando el archivo de reglas
+        KAFKA_OPTS: "-javaagent:/opt/kafka/jmx/jmx_prometheus_javaagent-1.5.0.jar=9091:/opt/kafka/jmx/kafka-jmx.yml"
+      volumes:
+        - kafka_controller_2_data:/tmp/kafka-logs
+        # Montamos la carpeta local en el contenedor en modo lectura
+        - ./monitoring/jmx:/opt/kafka/jmx:ro
+
+
+    kafka-broker-1:
+      image: apache/kafka:4.2.0
+      container_name: kafka-broker-1_SVS
+      mem_limit: 512m
+      cpus: 0.5
+      user: root
+      networks:
+        - bda-network
+      ports:
+        - "9094:9094" # Puerto mapeado al Host
+      environment:
+        KAFKA_NODE_ID: 4
+        KAFKA_PROCESS_ROLES: broker
+        KAFKA_LISTENERS: PLAINTEXT://:9092,EXTERNAL://:9094
+        KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-broker-1:9092,EXTERNAL://localhost:9094
+        KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+        KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+        KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+        KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-controller-1:9093,2@kafka-controller-2:9093
+        KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+        CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+        KAFKA_JVM_PERFORMANCE_OPTS: "-Xmx512M -Xms512M"
+        KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 2
+        KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 2
+        KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+        KAFKA_DEFAULT_REPLICATION_FACTOR: 2
+        KAFKA_MIN_INSYNC_REPLICAS: 1
+        # --- INYECCIÓN DEL AGENTE JMX ---
+        # Le decimos a Java que cargue el agente en el puerto 9091 usando el archivo de reglas
+        KAFKA_OPTS: "-javaagent:/opt/kafka/jmx/jmx_prometheus_javaagent-1.5.0.jar=9091:/opt/kafka/jmx/kafka-jmx.yml"
+      depends_on:
+        - kafka-controller-1
+        - kafka-controller-2
+      volumes:
+        - kafka_broker_1_data:/tmp/kafka-logs
+        # Montamos la carpeta local en el contenedor en modo lectura
+        - ./monitoring/jmx:/opt/kafka/jmx:ro
+
+    kafka-broker-2:
+      image: apache/kafka:4.2.0
+      container_name: kafka-broker-2_SVS
+      mem_limit: 512m
+      cpus: 0.5
+      user: root
+      networks:
+        - bda-network
+      ports:
+        - "9095:9095"
+      environment:
+        KAFKA_NODE_ID: 5
+        KAFKA_PROCESS_ROLES: broker
+        KAFKA_LISTENERS: PLAINTEXT://:9092,EXTERNAL://:9095
+        KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-broker-2:9092,EXTERNAL://localhost:9095
+        KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+        KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+        KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+        KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-controller-1:9093,2@kafka-controller-2:9093
+        KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+        CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+        KAFKA_JVM_PERFORMANCE_OPTS: "-Xmx512M -Xms512M"
+        KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 2
+        KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 2
+        KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+        KAFKA_DEFAULT_REPLICATION_FACTOR: 2
+        KAFKA_MIN_INSYNC_REPLICAS: 1
+        # --- INYECCIÓN DEL AGENTE JMX ---
+        # Le decimos a Java que cargue el agente en el puerto 9091 usando el archivo de reglas
+        KAFKA_OPTS: "-javaagent:/opt/kafka/jmx/jmx_prometheus_javaagent-1.5.0.jar=9091:/opt/kafka/jmx/kafka-jmx.yml"
+      depends_on:
+        - kafka-controller-1
+        - kafka-controller-2
+      volumes:
+        - kafka_broker_2_data:/tmp/kafka-logs
+        # Montamos la carpeta local en el contenedor en modo lectura
+        - ./monitoring/jmx:/opt/kafka/jmx:ro
+
+
+    # --- OBSERVABILIDAD (Kafbat UI) ---
+    kafka-ui:
+      image: ghcr.io/kafbat/kafka-ui:latest
+      container_name: kafka-ui_SVS
+      mem_limit: 256m         # ← bajado de 512m: solo UI web, no procesamiento de datos
+      cpus: 0.5
+      networks:
+        - bda-network
+      environment:
+        # Nombre que aparecerá en la interfaz
+        KAFKA_CLUSTERS_0_NAME: bda-cluster
+        # Apuntamos a los puertos INTERNOS de los brokers en Docker
+        KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-broker-1:9092,kafka-broker-2:9092
+        # Habilitamos la configuración dinámica desde la propia UI (muy útil en Labs)
+        DYNAMIC_CONFIG_ENABLED: 'true'
+        # Le dice a la aplicación Spring Boot que respete las cabeceras que le envía Traefik
+        SERVER_FORWARD_HEADERS_STRATEGY: FRAMEWORK
+      depends_on:
+        - kafka-broker-1
+        - kafka-broker-2
+      labels:
+        # Integración con nuestro Traefik
+        - "traefik.enable=true"
+        - "traefik.http.routers.kafkaui.rule=Host(`kafka.localhost`)"
+        - "traefik.http.services.kafkaui.loadbalancer.server.port=8080"
+        - "traefik.http.routers.kafkaui.entrypoints=web"
+
+    # --- NOTA: Kafka Connect eliminado ---
+    # Los 2 workers de Kafka Connect (kafka-worker-1 y kafka-worker-2) consumían
+    # 2 GB de RAM en total (1 GB cada uno), lo que provocaba que Elasticsearch
+    # fuera matado por el OOM-killer al quedarse sin memoria disponible.
+    # Su función (mover datos hacia/desde Kafka) se sustituye por producers/consumers
+    # Python ligeros usando la librería confluent-kafka. Ver ejemplo en el README.
+
+    # -------------------------------------------
+    # Monitoring con Prometheus
+    # -------------------------------------------
+    prometheus:
+      image: prom/prometheus:v3.5.1
+      container_name: prometheus_SVS
+      mem_limit: 192m         # ← bajado de 256m: scraping ligero en entorno de lab
+      cpus: 0.25
+      networks:
+        - bda-network
+      ports:
+        - "9090:9090" # Acceso directo a la UI de Prometheus
+      volumes:
+        # Inyectamos nuestra configuración
+        - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+        # Persistencia de métricas
+        - prometheus_data:/prometheus
+      command:
+        - '--config.file=/etc/prometheus/prometheus.yml'
+        - '--storage.tsdb.path=/prometheus'
+      labels:
+        # --- ENRUTAMIENTO TRAEFIK ---
+        - "traefik.enable=true"
+        - "traefik.http.routers.prometheus.rule=Host(`prometheus.localhost`)"
+        - "traefik.http.services.prometheus.loadbalancer.server.port=9090"
+        - "traefik.http.routers.prometheus.entrypoints=web"
+
+    # -------------------------------------------
+    # ELASTICSEARCH (Motor de búsqueda y analítica)
+    # Nodo único en modo desarrollo (sin seguridad)
+    # IMPORTANTE: ES 8.x necesita ~2x el heap en memoria total:
+    #   512m heap (Xmx) + ~512m off-heap (Lucene, OS cache) = 1g de mem_limit
+    #   Con menos de 1g el kernel OOM-killer mata el proceso al recibir queries.
+    # -------------------------------------------
+    elasticsearch:
+      image: elasticsearch:8.18.0
+      container_name: elasticsearch_SVS
+      mem_limit: 1g           # ← subido de 512m: ES necesita heap + off-heap
+      cpus: 0.25
+      networks:
+        - bda-network
+      ports:
+        - "9200:9200"   # API REST (Grafana la usa internamente para dashboards y alertas)
+      environment:
+        # Modo nodo único: no busca otros nodos en la red
+        - discovery.type=single-node
+        # Seguridad deshabilitada para entorno de lab (sin TLS, sin contraseña)
+        - xpack.security.enabled=false
+        - xpack.security.http.ssl.enabled=false
+        # Heap fijo en 512m: la mitad del mem_limit, deja el resto para Lucene
+        - ES_JAVA_OPTS=-Xms512m -Xmx512m
+        # Desactiva la telemetría de Elastic y el módulo ML (pesado)
+        - xpack.ml.enabled=false
+        # Reducimos el buffer de indexación para ahorrar RAM en lab
+        - indices.memory.index_buffer_size=5%
+        # Nombre de clúster y nodo
+        - cluster.name=bda-cluster
+        - node.name=es-node-1
+      volumes:
+        - elasticsearch_data:/usr/share/elasticsearch/data
+      # healthcheck permite que Grafana espere a que ES esté listo antes de arrancar
+      healthcheck:
+        test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+        interval: 20s
+        timeout: 10s
+        retries: 5
+        start_period: 40s
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.elasticsearch.rule=Host(`elasticsearch.localhost`)"
+        - "traefik.http.services.elasticsearch.loadbalancer.server.port=9200"
+        - "traefik.http.routers.elasticsearch.entrypoints=web"
+
+    # --- DASHBOARDS VISUALES ---
+    # Grafana se conecta tanto a Prometheus (métricas de infraestructura)
+    # como a Elasticsearch (logs y eventos urbanos), centralizando
+    # toda la observabilidad en un único panel de control.
+    # Sustituye a Kibana: visualiza tanto las alertas (índice alertas-sensores)
+    # como el conocimiento enriquecido (índice conocimiento-enriquecido).
+    grafana:
+      image: grafana/grafana:11.5.3
+      container_name: grafana_SVS
+      mem_limit: 192m         # ← bajado de 256m: solo visualización, no procesamiento
+      cpus: 0.25
+      restart: unless-stopped
+      networks:
+        - bda-network
+      ports:
+        - "3000:3000" # Acceso a la UI de Grafana
+      environment:
+        - GF_SECURITY_ADMIN_PASSWORD=admin # Contraseña por defecto
+        # Permite que Grafana instale el plugin de ES automáticamente si fuera necesario
+        - GF_INSTALL_PLUGINS=
+      volumes:
+        - grafana_data:/var/lib/grafana
+        # Provisioning automático de datasources (Prometheus + Elasticsearch)
+        - ./monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      depends_on:
+        prometheus:
+          condition: service_started
+        elasticsearch:
+          # Esperamos a que ES supere su healthcheck antes de iniciar Grafana
+          condition: service_healthy
+      labels:
+        # Opcional: Integración con Traefik
+        - "traefik.enable=true"
+        - "traefik.http.routers.grafana.rule=Host(`grafana.localhost`)"
+        - "traefik.http.services.grafana.loadbalancer.server.port=3000"
+        - "traefik.http.routers.grafana.entrypoints=web"
+
+    # --- KAFKA EXPORTER (Calculador de Lag de Consumidores) ---
+    kafka-exporter:
+      image: danielqsj/kafka-exporter:latest
+      container_name: kafka-exporter_SVS
+      mem_limit: 96m          # ← bajado de 128m: solo expone métricas, muy ligero
+      cpus: 0.25
+      networks:
+        - bda-network
+      # Le pasamos la lista de nuestros brokers internos
+      command:
+        - "--kafka.server=kafka-broker-1:9092"
+        - "--kafka.server=kafka-broker-2:9092"
+      ports:
+        - "9308:9308" # Puerto donde expone las métricas a Prometheus
+      depends_on:
+        - kafka-broker-1
+        - kafka-broker-2
